@@ -36,6 +36,9 @@ import java.util.Locale;
 import java.util.NoSuchElementException;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import javax.xml.XMLConstants;
+import javax.xml.parsers.SAXParser;
+import javax.xml.parsers.SAXParserFactory;
 import javax.xml.stream.XMLEventReader;
 import javax.xml.stream.XMLInputFactory;
 import javax.xml.stream.XMLStreamConstants;
@@ -63,6 +66,7 @@ import org.xml.sax.helpers.DefaultHandler;
  * Please add more.
  *
  * @see <a href="https://nvd.nist.gov/vuln/detail/CVE-2025-66516">CVE-2025-66516</a>
+ * @see <a href="https://nvd.nist.gov/vuln/detail/CVE-2018-11796">CVE-2018-11796</a>
  */
 public class XMLReaderUtilsTest {
 
@@ -472,6 +476,98 @@ public class XMLReaderUtilsTest {
             }
         } finally {
             XMLReaderUtils.setMaxEntityExpansions(DEFAULT_MAX_ENTITY_EXPANSIONS);
+        }
+    }
+
+    //CVE-2018-11796: the SAXParserFactory itself must refuse external entities and external DTDs,
+    //so that callers that do not wrap their handler in an OfflineContentHandler are protected too
+    @Test
+    public void testSAXParserFactoryDisablesExternalEntities() throws Exception {
+        SAXParserFactory factory = XMLReaderUtils.getSAXParserFactory();
+        assertTrue(factory.getFeature(XMLConstants.FEATURE_SECURE_PROCESSING));
+        assertFalse(factory.getFeature("http://xml.org/sax/features/external-general-entities"));
+        assertFalse(factory.getFeature("http://xml.org/sax/features/external-parameter-entities"));
+        assertFalse(factory.getFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd"));
+    }
+
+    //CVE-2018-11796: external entities and DTDs must not be read even if the handler is a plain
+    //DefaultHandler (no OfflineContentHandler, no entity resolver)
+    @Test(timeout = 60000)
+    public void testSAXExternalEntitiesAreNotResolvedWithoutOfflineHandler() throws Exception {
+        File secretFile = createSecretFile();
+        ConnectionProbe probe = new ConnectionProbe();
+        int connections;
+        try {
+            for (String xml : new String[]{ externalDTDXML(probe), externalGeneralEntityXML(probe),
+                    externalParameterEntityXML(probe), fileEntityXML(secretFile) }) {
+                for (SAXParser parser : new SAXParser[]{ XMLReaderUtils.getSAXParser(),
+                        XMLReaderUtils.getSAXParserFactory().newSAXParser() }) {
+                    allowExternalAccess(parser);
+                    StringWriter writer = new StringWriter();
+                    try {
+                        parser.parse(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)),
+                                new ToTextContentHandler(writer));
+                    } catch (SAXException | IOException e) {
+                        //a parse failure is fine as long as nothing external was read
+                    }
+                    assertFalse("SAX parser disclosed a local file via an external entity: " + writer,
+                            writer.toString().contains(SECRET));
+                }
+            }
+        } finally {
+            connections = probe.close();
+            secretFile.delete();
+        }
+        assertEquals("SAX parser fetched an external resource", 0, connections);
+    }
+
+    //CVE-2018-11796: the entity expansion limit must still apply when a parser is reused
+    //for several documents, and on every parser handed out
+    @Test(timeout = 60000)
+    public void testEntityExpansionLimitSurvivesParserReuse() throws Exception {
+        SAXParser parser = XMLReaderUtils.getSAXParser();
+        StringWriter writer = new StringWriter();
+        parser.parse(new ByteArrayInputStream(NESTED_ENTITIES_TWO_LEVELS.getBytes(StandardCharsets.UTF_8)),
+                new OfflineContentHandler(new ToTextContentHandler(writer)));
+        assertEquals(30, writer.toString().trim().length());
+
+        XMLReader reader = XMLReaderUtils.getXMLReader();
+        reader.setContentHandler(new OfflineContentHandler(new DefaultHandler()));
+        for (int i = 0; i < 20; i++) {
+            try {
+                parser.parse(new ByteArrayInputStream(NESTED_ENTITIES_THREE_LEVELS.getBytes(StandardCharsets.UTF_8)),
+                        new OfflineContentHandler(new DefaultHandler()));
+                fail("reused SAX parser expanded nested entities without limit on parse " + i);
+            } catch (SAXException e) {
+                limitCheck(e);
+            }
+            try {
+                reader.parse(new InputSource(new ByteArrayInputStream(
+                        NESTED_ENTITIES_THREE_LEVELS.getBytes(StandardCharsets.UTF_8))));
+                fail("reused XMLReader expanded nested entities without limit on parse " + i);
+            } catch (SAXException e) {
+                limitCheck(e);
+            }
+            try {
+                parseSAX(NESTED_ENTITIES_THREE_LEVELS, new ToTextContentHandler());
+                fail("SAX parser expanded nested entities without limit on parse " + i);
+            } catch (SAXException e) {
+                limitCheck(e);
+            }
+        }
+    }
+
+    /**
+     * The JDK's built-in parser already refuses external access when secure processing is
+     * explicitly enabled, but other parsers (e.g. xerces2) and deployments that set
+     * <code>javax.xml.accessExternalDTD</code> do not. Lift that restriction so that the
+     * test relies only on the features that XMLReaderUtils sets.
+     */
+    private static void allowExternalAccess(SAXParser parser) {
+        try {
+            parser.setProperty(XMLConstants.ACCESS_EXTERNAL_DTD, "all");
+        } catch (SAXException e) {
+            //not supported by this parser, which then does not restrict external access either
         }
     }
 
